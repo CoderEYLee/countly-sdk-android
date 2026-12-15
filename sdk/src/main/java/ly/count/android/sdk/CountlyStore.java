@@ -909,7 +909,7 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
 
         final Event event = new Event();
         event.key = key;
-        event.segmentation = segmentation;
+        event.segmentation = EventBatch.stamp(segmentation);
         event.timestamp = timestamp;
         event.hour = hour;
         event.dow = dow;

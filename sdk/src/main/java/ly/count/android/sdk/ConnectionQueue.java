@@ -682,16 +682,20 @@ class ConnectionQueue implements RequestQueueProvider {
         if (!checkInternalState()) {
             return;
         }
-        L.d("[Connection Queue] sendConsentChanges");
+        L.d("[Connection Queue] recordEvents");
 
         ////////////////////////////////////////////////////
         ///CONSENT FOR EVENTS IS CHECKED ON EVENT CREATION//
         ////////////////////////////////////////////////////
 
-        final String data = prepareCommonRequestData()
-            + "&events=" + events;
-
-        addRequestToQueue(data, false, callback);
+        final List<String> chunks = EventBatch.requestChunks(events);
+        if (chunks.isEmpty() && callback != null) {
+            callback.onRequestCompleted("No valid events to send", false);
+        }
+        for (int i = 0; i < chunks.size(); i++) {
+            final String data = prepareCommonRequestData() + chunks.get(i);
+            addRequestToQueue(data, false, i + 1 == chunks.size() ? callback : null);
+        }
         tick();
     }
 

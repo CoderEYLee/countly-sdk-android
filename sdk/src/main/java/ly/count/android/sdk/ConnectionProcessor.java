@@ -39,8 +39,6 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocketFactory;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 /**
  * ConnectionProcessor is a Runnable that is executed on a background
@@ -78,11 +76,6 @@ public class ConnectionProcessor implements Runnable {
     /** Set by the queue that builds this processor, so that each request goes to the server URL in use when it is sent. */
     BaseInfoProvider baseInfoProvider;
 
-    private enum RequestResult {
-        OK,         // success
-        RETRY       // retry MAX_RETRIES_BEFORE_SLEEP before switching to SLEEP
-    }
-
     ConnectionProcessor(final String serverURL, final StorageProvider storageProvider, final DeviceIdProvider deviceIdProvider, final ConfigurationProvider configProvider,
         final RequestInfoProvider requestInfoProvider, final SSLSocketFactory sslSocketFactory, final Map<String, String> requestHeaderCustomValues, ModuleLog logModule,
         HealthTracker healthTracker, Runnable backoffCallback, final Map<String, InternalRequestCallback> internalRequestCallbacks) {
@@ -97,6 +90,33 @@ public class ConnectionProcessor implements Runnable {
         internalRequestCallbacks_ = internalRequestCallbacks;
         L = logModule;
         this.healthTracker = healthTracker;
+    }
+
+    private void configureConnection(HttpURLConnection conn) {
+        conn.setConnectTimeout(configProvider_.getRequestTimeoutDurationMillis());
+        conn.setReadTimeout(configProvider_.getRequestTimeoutDurationMillis());
+        conn.setUseCaches(false);
+        conn.setDoInput(true);
+        addCustomRequestHeaders(conn);
+    }
+
+    /** 事件接口只接受 JSON POST，不使用 Countly 的表单签名或 gzip 查询参数。 */
+    private HttpURLConnection urlConnectionForEvents(String body) throws IOException {
+        String urlStr = getServerURL() + "/v1/events";
+        L.d("[ConnectionProcessor] request detail, method: [POST], URL: [" + urlStr + "], body: [" + body + "]");
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        applySslSocketFactory(conn);
+        configureConnection(conn);
+        conn.setDoOutput(true);
+        conn.setRequestMethod("POST");
+        conn.setRequestProperty("Content-Type", "application/json");
+        try (OutputStream output = conn.getOutputStream()) {
+            output.write(body.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException error) {
+            conn.disconnect();
+            throw error;
+        }
+        return conn;
     }
 
     synchronized public @NonNull URLConnection urlConnectionForServerRequest(@NonNull String requestData, @Nullable final String customEndpoint) throws IOException {
@@ -158,13 +178,8 @@ public class ConnectionProcessor implements Runnable {
             pccTsConfigureConnection = UtilsTime.getNanoTime();
         }
 
-        conn.setConnectTimeout(configProvider_.getRequestTimeoutDurationMillis());
-        conn.setReadTimeout(configProvider_.getRequestTimeoutDurationMillis());
-        conn.setUseCaches(false);
-        conn.setDoInput(true);
+        configureConnection(conn);
         conn.setRequestMethod("GET");
-
-        addCustomRequestHeaders(conn);
 
         L.v("[ConnectionProcessor] Has picturePath [" + hasPicturePath + "]");
 
@@ -415,7 +430,6 @@ public class ConnectionProcessor implements Runnable {
             long pccTsStartEndpointCheck = 0L;
             long pccTsStartOldRCheck = 0L;
             long pccTsStartGetURLConnection;
-            long pccTsStartRemainingRequests = 0L;
             long pccTsReadingStream;
             long pccTsStartHandlingResponse;
 
@@ -460,6 +474,15 @@ public class ConnectionProcessor implements Runnable {
             // get first request in a separate variable to modify and keep the original intact
             final String originalRequest = storedRequests[0];
             String requestData = originalRequest;//todo rework to another param approach
+
+            if (EventBatch.isPaused()) {
+                break;
+            }
+            final String jsonBody = EventBatch.jsonBodyForQuery(originalRequest);
+            if (jsonBody == null) {
+                storageProvider_.removeRequest(originalRequest);
+                continue;
+            }
 
             //lines logged while sending a log batch are not gathered, or every tick would upload a batch about the last one
             L.setOwnTransportWork(originalRequest.contains("&" + ModuleLog.transportMarker));
@@ -507,19 +530,6 @@ public class ConnectionProcessor implements Runnable {
                 pccTsStartEndpointCheck = UtilsTime.getNanoTime();
             }
 
-            String customEndpoint = null;
-
-            // checks if endPointOverrideTag exists in the eventData, and if so, extracts the endpoint and removes the tag from the evenData
-            String[] extractionResult = Utils.extractValueFromString(requestData, endPointOverrideTag, "&");
-            if (extractionResult[1] != null) {
-                requestData = extractionResult[0];
-
-                if (!extractionResult[1].isEmpty()) {
-                    customEndpoint = extractionResult[1];
-                }
-                L.v("[ConnectionProcessor] Custom end point detected for the request:[" + customEndpoint + "]");
-            }
-
             String[] callbackExtraction = Utils.extractValueFromString(requestData, "&callback_id=", "&");
             InternalRequestCallback requestCallback = null;
             String callbackID = callbackExtraction[1];
@@ -535,19 +545,6 @@ public class ConnectionProcessor implements Runnable {
 
             //------------------------
 
-            if (pcc != null) {
-                pccTsStartRemainingRequests = UtilsTime.getNanoTime();
-            }
-
-            // add the remaining request count
-            requestData = requestData + "&rr=" + (storedRequestCount - 1);
-
-            if (pcc != null) {
-                pcc.TrackCounterTimeNs("ConnectionProcessorRun_06_remainingRequests", UtilsTime.getNanoTime() - pccTsStartRemainingRequests);
-            }
-
-            //------------------------
-
             if (!(requestInfoProvider_.isDeviceAppCrawler() && requestInfoProvider_.ifShouldIgnoreCrawlers()) && !isRequestOld) {
                 //continue with sending the request to the server
                 URLConnection conn = null;
@@ -556,7 +553,7 @@ public class ConnectionProcessor implements Runnable {
                     pccTsStartGetURLConnection = UtilsTime.getNanoTime();
 
                     // initialize and open connection
-                    conn = urlConnectionForServerRequest(requestData, customEndpoint);
+                    conn = urlConnectionForEvents(jsonBody);
                     long setupServerRequestTime = UtilsTime.getNanoTime() - pccTsStartGetURLConnection;
                     L.d("[ConnectionProcessor] run, TIMING Setup server request took:[" + setupServerRequestTime / 1000000.0d + "] ms");
 
@@ -597,57 +594,7 @@ public class ConnectionProcessor implements Runnable {
                         pcc.TrackCounterTimeNs("ConnectionProcessorRun_13_ReadingStream", readingStreamTime);
                     }
 
-                    final RequestResult rRes;
-
-                    if (responseCode >= 200 && responseCode < 300) {
-
-                        if (responseString.isEmpty()) {
-                            L.v("[ConnectionProcessor] Response was empty, will retry");
-                            rRes = RequestResult.RETRY;
-                        } else {
-                            JSONObject jsonObject;
-                            try {
-                                jsonObject = new JSONObject(responseString);
-                            } catch (JSONException ex) {
-                                //failed to parse, so not a valid json
-                                jsonObject = null;
-                                L.d("[ConnectionProcessor] Failed to parse response [" + responseString + "].");
-                            }
-
-                            if (jsonObject == null) {
-                                //received unparseable response, retrying
-                                L.v("[ConnectionProcessor] Response was a unknown, will retry");
-                                rRes = RequestResult.RETRY;
-                            } else {
-                                if (jsonObject.has("result")) {
-                                    //contains result entry
-                                    L.v("[ConnectionProcessor] Response was a success");
-                                    rRes = RequestResult.OK;
-                                } else {
-                                    L.v("[ConnectionProcessor] Response does not contain 'result', will retry");
-                                    rRes = RequestResult.RETRY;
-                                }
-                            }
-                        }
-                    } else if (responseCode >= 300 && responseCode < 400) {
-                        //assume redirect
-                        L.d("[ConnectionProcessor] Encountered redirect, will retry");
-                        rRes = RequestResult.RETRY;
-                    } else if (responseCode == 400 || responseCode == 404) {
-                        L.d("[ConnectionProcessor] Bad request, will still retry");
-                        rRes = RequestResult.RETRY;
-                    } else if (responseCode > 400) {
-                        //server down, try again later
-                        L.d("[ConnectionProcessor] Server is down, will retry");
-                        rRes = RequestResult.RETRY;
-                    } else {
-                        L.d("[ConnectionProcessor] Bad response code, will retry");
-                        rRes = RequestResult.RETRY;
-                    }
-
-                    // an 'if' needs to be used here so that a 'switch' statement does not 'eat' the 'break' call
-                    // that is used to get out of the request loop
-                    if (rRes == RequestResult.OK) {
+                    if (responseCode >= 200 && responseCode < 300 && EventBatch.isSuccessResponse(responseString)) {
                         if (requestCallback != null) {
                             requestCallback.onRequestCompleted(null, true);
                             internalRequestCallbacks_.remove(callbackID);
@@ -665,9 +612,7 @@ public class ConnectionProcessor implements Runnable {
                             requestCallback.onRequestCompleted(responseString, false);
                             internalRequestCallbacks_.remove(callbackID);
                         }
-                        blockCompressionIfCompressed(conn);
-                        // will retry later
-                        // warning was logged above, stop processing, let next tick take care of retrying
+                        L.d("[ConnectionProcessor] Event batch was not accepted, will retry");
                         healthTracker.logFailedNetworkRequest(responseCode, responseString);//notify the health tracker of the issue
                         healthTracker.saveState();
 
